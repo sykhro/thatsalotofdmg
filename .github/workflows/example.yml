@@ -1,0 +1,96 @@
+name: Example
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+
+      - name: Build twice
+        run: |
+          mkdir "$RUNNER_TEMP/images"
+          for format in UDZO ULMO; do
+            example/build.sh "$RUNNER_TEMP/first.dmg" --format "$format"
+            example/build.sh "$RUNNER_TEMP/images/MyApp-$format.dmg" --format "$format"
+            cmp "$RUNNER_TEMP/first.dmg" "$RUNNER_TEMP/images/MyApp-$format.dmg"
+          done
+          shasum -a 256 "$RUNNER_TEMP"/images/*.dmg
+
+      - name: Build with extended attributes
+        run: |
+          # Git doesn't keep extended attributes. Linux keeps those of macOS in the user namespace.
+          set_attribute() {
+            if [ "$RUNNER_OS" = macOS ]; then
+              xattr -wx "$2" "$3" "$1"
+            else
+              python3 -c 'import os, sys; os.setxattr(sys.argv[1], "user." + sys.argv[2], bytes.fromhex(sys.argv[3]))' "$@"
+            fi
+          }
+          hex() { python3 -c 'import sys; print(eval(sys.argv[1]).hex())' "$1"; }
+          source="$RUNNER_TEMP/attributes"
+          cp -R example/contents "$source"
+          set_attribute "$source/MyApp.app" com.example.folder "$(hex 'b"yes"')"
+          set_attribute "$source/MyApp.app/Contents/Info.plist" com.apple.FinderInfo "$(hex 'b"TEXTttxt\x40" + bytes(23)')"
+          set_attribute "$source/MyApp.app/Contents/Info.plist" com.apple.ResourceFork "$(hex 'b"resource" * 100')"
+          # Too large to store in its attributes B-tree record, but small enough for ext4, which keeps all
+          # attributes of a file in one block
+          set_attribute "$source/MyApp.app/Contents/MacOS/MyApp" com.example.large "$(hex 'bytes(range(256)) * 8')"
+          for build in first second; do
+            uv run --locked thatsalotofdmg "$source" -o "$RUNNER_TEMP/$build.dmg" --name MyApp \
+              --timestamp "$(git log -1 --format=%ct)"
+          done
+          cmp "$RUNNER_TEMP/first.dmg" "$RUNNER_TEMP/second.dmg"
+          mv "$RUNNER_TEMP/second.dmg" "$RUNNER_TEMP/images/MyApp-attributes.dmg"
+
+      - name: Verify
+        if: runner.os == 'macOS'
+        run: |
+          for image in "$RUNNER_TEMP"/images/*.dmg; do hdiutil verify "$image"; done
+
+      - name: Sign ad hoc and remove the signature again
+        if: runner.os == 'macOS'
+        run: |
+          cp "$RUNNER_TEMP/images/MyApp-UDZO.dmg" "$RUNNER_TEMP/signed.dmg"
+          codesign --sign - "$RUNNER_TEMP/signed.dmg"
+          codesign --verify "$RUNNER_TEMP/signed.dmg"
+          uv run --locked thatsalotofdmg --unsign "$RUNNER_TEMP/signed.dmg" -o "$RUNNER_TEMP/unsigned.dmg"
+          cmp "$RUNNER_TEMP/unsigned.dmg" "$RUNNER_TEMP/images/MyApp-UDZO.dmg"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: MyApp-${{ matrix.os }}
+          path: ${{ runner.temp }}/images
+
+  compare:
+    name: Same image on macOS and Linux
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: MyApp-*
+
+      - name: Compare
+        run: |
+          sha256sum MyApp-*/*.dmg
+          for image in UDZO ULMO attributes; do
+            cmp "MyApp-macos-15/MyApp-$image.dmg" "MyApp-ubuntu-24.04/MyApp-$image.dmg"
+          done
