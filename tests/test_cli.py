@@ -1,7 +1,11 @@
 """Command line parsing, and a complete image with awkward names built through the command line."""
 
 import argparse
+import os
 import struct
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -151,3 +155,82 @@ def test_compression_preset(tmp_path: Path) -> None:
         assert result.returncode == 0, result.stderr
     images = {name: (tmp_path / f"{name}.dmg").read_bytes() for name in ("default", "six", "one")}
     assert images["default"] == images["six"] != images["one"]
+
+
+@pytest.mark.parametrize("option", ["--file", "--volume-icon", "--background"])
+@pytest.mark.parametrize("link_component", ["file", "directory"])
+def test_asset_symlink_cannot_embed_private_file(tmp_path: Path, option: str, link_component: str) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / "asset").write_bytes(b"PRIVATE_BUILD_SECRET")
+    if link_component == "file":
+        asset = tmp_path / "asset"
+        asset.symlink_to(private / "asset")
+    else:
+        linked_directory = tmp_path / "assets"
+        linked_directory.symlink_to(private, target_is_directory=True)
+        asset = linked_directory / "asset"
+    argument = f"asset={asset}" if option == "--file" else str(asset)
+    output = tmp_path / "out.dmg"
+
+    result = run_cli(source, "-o", output, "--name", "Audit", option, argument, "--geometry", "1x1")
+
+    assert result.returncode != 0
+    assert "symbolic links" in result.stderr
+    assert not output.exists()
+
+
+def test_source_tree_symlink_is_stored_without_reading_target(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    private = tmp_path / "private"
+    private.write_bytes(b"PRIVATE_BUILD_SECRET")
+    (source / "asset").symlink_to(private)
+
+    (entry,) = cli.read_tree(source)
+
+    assert entry.data == str(private).encode()
+    assert b"PRIVATE_BUILD_SECRET" not in entry.data
+
+
+def test_source_directory_symlink_is_rejected(tmp_path: Path) -> None:
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / "asset").write_bytes(b"PRIVATE_BUILD_SECRET")
+    source = tmp_path / "source"
+    source.symlink_to(private, target_is_directory=True)
+    output = tmp_path / "out.dmg"
+
+    result = run_cli(source, "-o", output, "--name", "Audit")
+
+    assert result.returncode != 0
+    assert "symbolic links" in result.stderr
+    assert not output.exists()
+
+
+def test_opened_file_extended_attributes_are_rejected(tmp_path: Path) -> None:
+    asset = tmp_path / "asset"
+    asset.write_bytes(b"asset")
+    if sys.platform == "darwin":
+        subprocess.run(["xattr", "-w", "com.example.audit", "1", asset], check=True)
+    else:
+        os.setxattr(asset, "user.example.audit", b"1")
+
+    with pytest.raises(cli.InputError, match="extended attributes"):
+        cli.read_file("asset", asset)
+
+
+@macos
+def test_macos_system_tmp_alias_is_accepted() -> None:
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        root = Path(directory)
+        source = root / "source"
+        source.mkdir()
+        output = root / "out.dmg"
+
+        result = run_cli(source, "-o", output, "--name", "Audit")
+
+        assert result.returncode == 0, result.stderr
+        assert output.exists()

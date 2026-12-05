@@ -1,7 +1,9 @@
 """Command line interface."""
 
 import argparse
+import contextlib
 import ctypes
+import errno
 import hashlib
 import os
 import re
@@ -25,37 +27,134 @@ class InputError(Exception):
     """The input can't be stored in the image."""
 
 
-def extended_attributes(path: Path) -> list[str]:
-    """:returns: the names of the extended attributes of ``path`` itself, not of a symlink's target"""
+def extended_attributes(path: Path | int) -> list[str]:
+    """:returns: the attributes of an open file, or of ``path`` itself without following a symlink"""
     if sys.platform == "linux":
-        return os.listxattr(path, follow_symlinks=False)
-    # macOS: ssize_t listxattr(const char *path, char *namebuf, size_t size, int options)
+        return os.listxattr(path) if isinstance(path, int) else os.listxattr(path, follow_symlinks=False)
+    # macOS needs the libc path and file-descriptor APIs.
     libc = ctypes.CDLL(None, use_errno=True)
-    libc.listxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int]
-    libc.listxattr.restype = ctypes.c_ssize_t
-    encoded = os.fsencode(path)
-    size = libc.listxattr(encoded, None, 0, XATTR_NOFOLLOW)
-    if size < 0:
-        errno = ctypes.get_errno()
-        raise OSError(errno, os.strerror(errno), str(path))
+    target: bytes | int
+    if isinstance(path, int):
+        function = libc.flistxattr
+        function.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int]
+        target, options = path, 0
+    else:
+        function = libc.listxattr
+        function.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int]
+        target, options = os.fsencode(path), XATTR_NOFOLLOW
+    function.restype = ctypes.c_ssize_t
+    size = function(target, None, 0, options)
+    if size == -1:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(path))
     buffer = ctypes.create_string_buffer(size)
-    libc.listxattr(encoded, buffer, size, XATTR_NOFOLLOW)
-    return [os.fsdecode(name) for name in buffer.raw.split(b"\0") if name]
+    length = function(target, buffer, size, options)
+    if length == -1:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(path))
+    return [os.fsdecode(name) for name in buffer.raw[:length].split(b"\0") if name]
 
 
-def check_attributes(path: Path) -> None:
+def check_attributes(path: Path, fd: int | None = None) -> None:
     """The volume has no attributes B-tree, and dropping extended attributes can break
     code signatures or Finder metadata.
 
     :raises InputError: if ``path`` has extended attributes
     """
-    if attributes := sorted(set(extended_attributes(path)) - IGNORED_ATTRIBUTES):
+    if attributes := sorted(set(extended_attributes(fd if fd is not None else path)) - IGNORED_ATTRIBUTES):
         raise InputError(f"{path}: extended attributes aren't supported: {', '.join(attributes)}")
+
+
+def path_components(path: Path) -> tuple[str, ...]:
+    """Returns path components, translating macOS's root-owned system aliases."""
+    parts = path.parts[1:] if path.is_absolute() else path.parts
+    # macOS spells these root-owned system directories as symlinks into /private.
+    if sys.platform == "darwin" and path.is_absolute() and parts and parts[0] in {"var", "tmp", "etc"}:
+        with contextlib.suppress(OSError):
+            if (Path("/") / parts[0]).readlink() == Path("private") / parts[0]:
+                parts = ("private", *parts)
+    return parts
+
+
+def open_path(path: Path, flags: int) -> int:
+    """Opens every component relative to a pinned directory, without following untrusted symlinks."""
+    current = os.open("/" if path.is_absolute() else ".", os.O_RDONLY | os.O_DIRECTORY)
+    parts = path_components(path)
+    try:
+        for part in parts[:-1]:
+            next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
+            os.close(current)
+            current = next_fd
+        return os.open(parts[-1] if parts else ".", flags | os.O_NOFOLLOW, dir_fd=current)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise InputError(f"{path}: symbolic links and non-directory path components aren't supported") from error
+        raise
+    finally:
+        os.close(current)
+
+
+def read_regular_file(name: str, path: Path, fd: int, creator: bytes = bytes(4)) -> hfs.Entry:
+    """Reads and validates the same opened inode, even if its path changes during the build."""
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise InputError(f"{path}: expected a regular file")
+        check_attributes(path, stream.fileno())
+        return hfs.file(name, stream.read(), stat.S_IMODE(info.st_mode), creator)
+
+
+def read_tree_fd(directory_fd: int, path: Path) -> list[hfs.Entry]:
+    """Reads a source directory through its pinned descriptor."""
+    entries = []
+    with os.scandir(directory_fd) as iterator:
+        names = sorted(entry.name for entry in iterator)
+    for name in names:
+        child = path / name
+        info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        permissions = stat.S_IMODE(info.st_mode)
+        if stat.S_ISLNK(info.st_mode):
+            check_attributes(child)
+            entries.append(hfs.symlink(name, os.readlink(name, dir_fd=directory_fd)))
+        elif stat.S_ISDIR(info.st_mode):
+            child_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory_fd)
+            try:
+                check_attributes(child, child_fd)
+                entries.append(hfs.directory(name, read_tree_fd(child_fd, child), permissions))
+            finally:
+                os.close(child_fd)
+        elif stat.S_ISREG(info.st_mode):
+            child_fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory_fd)
+            entries.append(read_regular_file(name, child, child_fd))
+        else:
+            raise InputError(f"{child}: unsupported file type")
+    return entries
 
 
 def read_tree(path: Path) -> list[hfs.Entry]:
     """:returns: the contents of the folder at ``path``, recursively
     :raises InputError: for extended attributes and file types other than folders, files and symlinks"""
+    if os.name == "nt":
+        return read_tree_windows(path)
+    directory_fd = open_path(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        return read_tree_fd(directory_fd, path)
+    finally:
+        os.close(directory_fd)
+
+
+def read_file(name: str, path: Path, creator: bytes = bytes(4)) -> hfs.Entry:
+    """:returns: the file at ``path`` as an entry called ``name``
+    :raises InputError: for symlinks, non-regular files and extended attributes on macOS and Linux"""
+    if os.name == "nt":
+        check_attributes(path)
+        return hfs.file(name, path.read_bytes(), stat.S_IMODE(path.stat().st_mode), creator)
+    fd = open_path(path, os.O_RDONLY | os.O_NONBLOCK)
+    return read_regular_file(name, path, fd, creator)
+
+
+def read_tree_windows(path: Path) -> list[hfs.Entry]:
+    """Keeps the existing Windows traversal until secure handle-based traversal is available."""
     entries = []
     for child in sorted(path.iterdir()):
         check_attributes(child)
@@ -64,19 +163,12 @@ def read_tree(path: Path) -> list[hfs.Entry]:
         if stat.S_ISLNK(info.st_mode):
             entries.append(hfs.symlink(child.name, str(child.readlink())))
         elif stat.S_ISDIR(info.st_mode):
-            entries.append(hfs.directory(child.name, read_tree(child), permissions))
+            entries.append(hfs.directory(child.name, read_tree_windows(child), permissions))
         elif stat.S_ISREG(info.st_mode):
             entries.append(hfs.file(child.name, child.read_bytes(), permissions))
         else:
             raise InputError(f"{child}: unsupported file type")
     return entries
-
-
-def read_file(name: str, path: Path, creator: bytes = bytes(4)) -> hfs.Entry:
-    """:returns: the file at ``path`` as an entry called ``name``
-    :raises InputError: for extended attributes"""
-    check_attributes(path)
-    return hfs.file(name, path.read_bytes(), stat.S_IMODE(path.stat().st_mode), creator)
 
 
 DEFAULT_SIZE = (640, 400)
@@ -320,5 +412,5 @@ def main() -> None:
         args.output.write_bytes(image)
         if args.sign:
             sign(args.output, args.sign, args.name)
-    except (InputError, ValueError) as error:
+    except (InputError, OSError, ValueError) as error:
         sys.exit(f"thatsalotofdmg: {error}")
