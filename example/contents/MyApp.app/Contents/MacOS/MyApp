@@ -1,0 +1,2 @@
+#!/bin/sh
+osascript -e 'display dialog "Hello from a reproducible disk image" buttons {"OK"}'
